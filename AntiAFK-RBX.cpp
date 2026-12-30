@@ -278,6 +278,7 @@ using namespace std::chrono_literals;
 #define ID_RAM_CLEAN_MODE_HYBRID 1345
 #define ID_RAM_CLEANER_RUNTIME_TOGGLE 1346
 #define ID_INTERVAL_MACRO_TOGGLE 1349
+#define ID_SCREENSHOT_TOGGLE 1990
 #define ID_RECONNECT_INTERVAL_OFF 1371
 #define ID_RECONNECT_INTERVAL_30 1372
 #define ID_RECONNECT_INTERVAL_60 1373
@@ -455,6 +456,7 @@ std::atomic<bool> g_manualReconnectCheckRunning(false);
 std::atomic<int> g_intervalMacroGen(0);
 std::mutex g_intervalMacroThreadMutex;
 std::atomic<int> g_reconnectMacroDelaySec(60);
+std::atomic<bool> g_screenshotEnabled(false);
 std::mutex g_reconnectMacroDelayMutex;
 struct ReconnectMacroPendingRecord {
     DWORD pid = 0;
@@ -7185,6 +7187,72 @@ bool CheckForAutoReconnectNoFocus(HWND hRobloxWnd)
     return true;
 }
 
+// Screenshot the Roblox window after a reconnect and send it to the Discord webhook
+static void SendReconnectScreenshot(HWND hwnd) {
+    if (!g_discordWebhookEnabled.load() || !g_screenshotEnabled.load()) return;
+    std::wstring url = GetDiscordWebhookUrlCopy();
+    if (!IsDiscordWebhookUrl(url) || !IsWindow(hwnd) || IsIconic(hwnd)) return;
+
+    RECT rc = {};
+    if (!GetWindowRect(hwnd, &rc)) return;
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC screen = GetDC(NULL);
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateCompatibleBitmap(screen, w, h);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BOOL captured = PrintWindow(hwnd, mem, 2 /* PW_RENDERFULLCONTENT */);
+    SelectObject(mem, old);
+
+    std::string png;
+    IStream* stream = NULL;
+    if (captured && SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &stream))) {
+        const CLSID pngId = { 0x557cf406, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+        Gdiplus::Bitmap image(bmp, (HPALETTE)NULL);
+        if (image.Save(stream, &pngId, NULL) == Gdiplus::Ok) {
+            HGLOBAL mm = NULL;
+            STATSTG st = {};
+            if (SUCCEEDED(GetHGlobalFromStream(stream, &mm)) && SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME))) {
+                const char* data = (const char*)GlobalLock(mm);
+                if (data) { png.assign(data, (size_t)st.cbSize.QuadPart); GlobalUnlock(mm); }
+            }
+        }
+        stream->Release();
+    }
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+    if (png.empty()) return;
+
+    std::thread([url, png]() {
+        wchar_t host[256] = {}, path[2048] = {};
+        URL_COMPONENTSW uc = {};
+        uc.dwStructSize = sizeof(uc);
+        uc.lpszHostName = host; uc.dwHostNameLength = _countof(host);
+        uc.lpszUrlPath = path;  uc.dwUrlPathLength = _countof(path);
+        if (!InternetCrackUrlW(url.c_str(), 0, 0, &uc)) return;
+
+        const std::string b = "----AntiAfkShot7f3a9c";
+        std::string body = "--" + b + "\r\n"
+            "Content-Disposition: form-data; name=\"files[0]\"; filename=\"reconnect.png\"\r\n"
+            "Content-Type: image/png\r\n\r\n" + png + "\r\n--" + b + "--\r\n";
+
+        HINTERNET net = InternetOpenW(L"AntiAFK-RBX/4.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+        if (!net) return;
+        HINTERNET con = InternetConnectW(net, host, uc.nPort, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+        HINTERNET req = con ? HttpOpenRequestW(con, L"POST", path, NULL, NULL, NULL,
+            INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0) : NULL;
+        if (req) {
+            const wchar_t* head = L"Content-Type: multipart/form-data; boundary=----AntiAfkShot7f3a9c\r\n";
+            HttpSendRequestW(req, head, (DWORD)-1, (LPVOID)body.data(), (DWORD)body.size());
+            InternetCloseHandle(req);
+        }
+        if (con) InternetCloseHandle(con);
+        InternetCloseHandle(net);
+    }).detach();
+}
+
 static void MacroEngine_RunPendingReconnectMacros() {
     if (g_stopThread.load() || !g_isAfkStarted.load() || !g_autoReconnect.load() || g_reconnectCheckAbort.load()) {
         std::lock_guard<std::mutex> lock(g_reconnectMacroDelayMutex);
@@ -7217,6 +7285,7 @@ static void MacroEngine_RunPendingReconnectMacros() {
             if (g_stopThread.load()) break;
             MacroEngine_ExecuteMacro(m, w);
         }
+        SendReconnectScreenshot(w);
     }
 }
 
@@ -13343,6 +13412,8 @@ void SaveSettings()
         RegSetValueEx(hKey, L"DiscordNotifyStop", 0, REG_DWORD, (const BYTE*)&discordNotifyStop, sizeof(DWORD));
         RegSetValueEx(hKey, L"DiscordNotifyAction", 0, REG_DWORD, (const BYTE*)&discordNotifyAction, sizeof(DWORD));
         RegSetValueEx(hKey, L"DiscordNotifyReconnect", 0, REG_DWORD, (const BYTE*)&discordNotifyReconnect, sizeof(DWORD));
+        DWORD shot = g_screenshotEnabled.load() ? 1 : 0;
+        RegSetValueEx(hKey, L"ReconnectScreenshot", 0, REG_DWORD, (const BYTE*)&shot, sizeof(DWORD));
         RegSetValueEx(hKey, L"DiscordNotifyReset", 0, REG_DWORD, (const BYTE*)&discordNotifyReset, sizeof(DWORD));
         RegSetValueEx(hKey, L"DiscordNotifyErrors", 0, REG_DWORD, (const BYTE*)&discordNotifyErrors, sizeof(DWORD));
         {
@@ -13673,6 +13744,9 @@ bool LoadSettings()
         RegQueryValueEx(hKey, L"DiscordNotifyStop", NULL, NULL, (LPBYTE)&discordNotifyStop, &dataSize); dataSize = sizeof(DWORD);
         RegQueryValueEx(hKey, L"DiscordNotifyAction", NULL, NULL, (LPBYTE)&discordNotifyAction, &dataSize); dataSize = sizeof(DWORD);
         RegQueryValueEx(hKey, L"DiscordNotifyReconnect", NULL, NULL, (LPBYTE)&discordNotifyReconnect, &dataSize); dataSize = sizeof(DWORD);
+        DWORD shot = 0;
+        RegQueryValueEx(hKey, L"ReconnectScreenshot", NULL, NULL, (LPBYTE)&shot, &dataSize); dataSize = sizeof(DWORD);
+        g_screenshotEnabled = shot != 0;
         RegQueryValueEx(hKey, L"DiscordNotifyReset", NULL, NULL, (LPBYTE)&discordNotifyReset, &dataSize); dataSize = sizeof(DWORD);
         RegQueryValueEx(hKey, L"DiscordNotifyErrors", NULL, NULL, (LPBYTE)&discordNotifyErrors, &dataSize); dataSize = sizeof(DWORD);
         RegQueryValueEx(hKey, L"DiscordNotifyMacro", NULL, NULL, (LPBYTE)&discordNotifyMacro, &dataSize); dataSize = sizeof(DWORD);
@@ -16783,6 +16857,7 @@ void CreateTrayMenu(bool afk)
         SetMenuIconPopup(g_hMenu, hMacrosMenu, 0xE8B7);
         AppendMenu(g_hMenu, MF_STRING | MF_POPUP, (UINT_PTR)hAutomationMenu, L"Automation");
         SetMenuIconPopup(g_hMenu, hAutomationMenu, 0xE945);
+    AppendMenu(hIntegrationsMenu, MF_STRING | (g_screenshotEnabled.load() ? MF_CHECKED : 0), ID_SCREENSHOT_TOGGLE, L"Reconnect Screenshot");
         AppendMenu(g_hMenu, MF_STRING | MF_POPUP, (UINT_PTR)hIntegrationsMenu, L"Integrations");
         SetMenuIconPopup(g_hMenu, hIntegrationsMenu, 0xE774);
         AppendMenu(g_hMenu, MF_STRING | MF_POPUP, (UINT_PTR)hDiagnosticsMenu, L"Diagnostics");
@@ -37681,6 +37756,11 @@ case ID_AUTO_RESET:
             ShowStatusBarOverlay(g_ramCleanerAutoStart.load() ? L"Auto RAM Cleaner enabled" : L"Auto RAM Cleaner disabled", 1700, g_hMainUiWnd && IsWindow(g_hMainUiWnd) ? g_hMainUiWnd : hwnd);
             break;
         }
+        case ID_SCREENSHOT_TOGGLE:
+            g_screenshotEnabled = !g_screenshotEnabled.load();
+            SaveSettings();
+            QueueRefreshTrayMenu(g_isAfkStarted.load());
+            break;
         case ID_INTERVAL_MACRO_TOGGLE:
         {
             if (g_isAfkStarted.load()) {
