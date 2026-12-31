@@ -7293,7 +7293,7 @@ static void TestRobloxScreenshot() {
 }
 
 // ---- Retail Tycoon 2: money statistics ----
-static std::wstring OcrText(const std::vector<BYTE>& bgra, int w, int h) {
+static std::wstring OcrText(const std::vector<BYTE>& bgra, int w, int h, std::wstring& error) {
 #ifdef _MSC_VER
     try {
         using namespace winrt::Windows::Graphics::Imaging;
@@ -7301,9 +7301,11 @@ static std::wstring OcrText(const std::vector<BYTE>& bgra, int w, int h) {
         writer.WriteBytes(winrt::array_view<const uint8_t>(bgra.data(), bgra.data() + bgra.size()));
         auto bitmap = SoftwareBitmap::CreateCopyFromBuffer(writer.DetachBuffer(), BitmapPixelFormat::Bgra8, w, h);
         auto engine = winrt::Windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages();
-        if (!engine) return L"";
+        if (!engine) { error = L"Windows has no text recognition language installed."; return L""; }
         return std::wstring(engine.RecognizeAsync(bitmap).get().Text().c_str());
-    } catch (...) {}
+    } catch (const winrt::hresult_error& e) {
+        error = L"Windows text recognition failed: " + std::wstring(e.message().c_str());
+    } catch (...) { error = L"Windows text recognition failed."; }
 #endif
     return L"";
 }
@@ -7364,9 +7366,13 @@ static bool ReadMoney(long long& value, std::wstring& note) {
             HGDIOBJ old = SelectObject(mem, bmp);
             if (PrintWindow(hwnd, mem, 3)) {
                 GdiFlush();
-                int x0 = w / 4, cw = w / 2;
+                int cw = w * 3 / 10 > 420 ? w * 3 / 10 : 420;
+                if (cw > w) cw = w;
+                int x0 = (w - cw) / 2;
                 int ch = h / 14 > 70 ? h / 14 : 70;
-                const int k = 3, pad = 30;
+                const int pad = 30;
+                int k = 3;
+                while (k > 1 && cw * k + pad * 2 > 2500) --k; // Windows OCR rejects images over 2600 px
                 ow = cw * k + pad * 2; oh = ch * k + pad * 2;
                 out.assign((size_t)ow * oh * 4, 255);
                 for (int y = 0; y < ch * k; ++y)
@@ -7384,7 +7390,9 @@ static bool ReadMoney(long long& value, std::wstring& note) {
         ReleaseDC(NULL, screen);
     }
     if (out.empty()) { note = L"Could not capture Roblox."; return false; }
-    std::wstring text = OcrText(out, ow, oh);
+    std::wstring error;
+    std::wstring text = OcrText(out, ow, oh, error);
+    if (!error.empty()) { note = error; return false; }
     if (!ParseMoney(text, value)) { note = L"Could not read the balance. Text seen: \"" + text + L"\""; return false; }
     return true;
 }
@@ -27233,9 +27241,9 @@ bool MainUI_Paint_DrawContent(HDC hdc, const RECT& clientRect, MainUIData* pData
             y += rowH + vGap;
             pData->moneyToggleRect = pData->moneyTestRect = { 0, 0, 0, 0 };
             if (g_retailExpanded) {
-                pData->moneyToggleRect = { ctrlStartX, y, ctrlEndX, y + rowH };
+                pData->moneyToggleRect = { 40, y, ctrlEndX, y + rowH };
                 y += rowH + vGap;
-                pData->moneyTestRect = { ctrlStartX, y, ctrlEndX, y + rowH };
+                pData->moneyTestRect = { 40, y, ctrlEndX, y + rowH };
             }
         } else if (pData->currentPage == 5) { // Discord
             const int noteH = 26;
@@ -27355,7 +27363,7 @@ bool MainUI_Paint_DrawContent(HDC hdc, const RECT& clientRect, MainUIData* pData
     }
 
     const int total_nav_w = clientRect.right;
-    const int collapsed_w = 48;
+    const int collapsed_w = 42;
 
     const bool isHoveringAnotherTab = pData->hoveringNavItem != -1 && pData->hoveringNavItem != pData->currentPage;
     auto shouldExpandNavItem = [&](size_t index) {
