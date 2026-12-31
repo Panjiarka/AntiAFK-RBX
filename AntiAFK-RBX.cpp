@@ -36,6 +36,14 @@ const wchar_t* g_Version = L"v.4.1.0";
 #include <cmath>
 #include <winreg.h>
 #include <WinInet.h>
+#ifdef _MSC_VER
+#undef GetCurrentTime
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Imaging.h>
+#include <winrt/Windows.Media.Ocr.h>
+#include <winrt/Windows.Storage.Streams.h>
+#pragma comment(lib, "windowsapp")
+#endif
 #include <gdiplus.h>
 #include <fstream>
 #include <sstream>
@@ -281,6 +289,7 @@ using namespace std::chrono_literals;
 #define ID_SCREENSHOT_TOGGLE 1990
 #define ID_HEARTBEAT_SHOT_TOGGLE 1991
 #define ID_SCREENSHOT_TEST 1992
+#define ID_MONEY_TOGGLE 1993
 #define ID_RECONNECT_INTERVAL_OFF 1371
 #define ID_RECONNECT_INTERVAL_30 1372
 #define ID_RECONNECT_INTERVAL_60 1373
@@ -460,6 +469,8 @@ std::mutex g_intervalMacroThreadMutex;
 std::atomic<int> g_reconnectMacroDelaySec(60);
 std::atomic<bool> g_screenshotEnabled(false);
 std::atomic<bool> g_heartbeatShotEnabled(false);
+std::atomic<bool> g_moneyStats(false);
+static bool g_retailExpanded = false;
 std::mutex g_reconnectMacroDelayMutex;
 struct ReconnectMacroPendingRecord {
     DWORD pid = 0;
@@ -7281,6 +7292,226 @@ static void TestRobloxScreenshot() {
     }).detach();
 }
 
+// ---- Retail Tycoon 2: money statistics ----
+static std::wstring OcrText(const std::vector<BYTE>& bgra, int w, int h) {
+#ifdef _MSC_VER
+    try {
+        using namespace winrt::Windows::Graphics::Imaging;
+        winrt::Windows::Storage::Streams::DataWriter writer;
+        writer.WriteBytes(winrt::array_view<const uint8_t>(bgra.data(), bgra.data() + bgra.size()));
+        auto bitmap = SoftwareBitmap::CreateCopyFromBuffer(writer.DetachBuffer(), BitmapPixelFormat::Bgra8, w, h);
+        auto engine = winrt::Windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages();
+        if (!engine) return L"";
+        return std::wstring(engine.RecognizeAsync(bitmap).get().Text().c_str());
+    } catch (...) {}
+#endif
+    return L"";
+}
+
+static bool ParseMoney(const std::wstring& text, long long& value) {
+    std::wstring t;
+    for (wchar_t c : text) if (!iswspace(c)) t += c;
+    size_t p = t.find_last_of(L"$S");
+    if (p == std::wstring::npos) return false;
+    std::wstring num;
+    double mult = 1;
+    for (size_t i = p + 1; i < t.size(); ++i) {
+        wchar_t c = t[i];
+        if (c == L'O' || c == L'o') c = L'0';
+        if (c == L'l' || c == L'I') c = L'1';
+        if (iswdigit(c) || c == L',' || c == L'.') num += c;
+        else {
+            if (c == L'K' || c == L'k') mult = 1e3;
+            if (c == L'M') mult = 1e6;
+            if (c == L'B') mult = 1e9;
+            break;
+        }
+    }
+    std::wstring digits;
+    int group = 0; bool separated = false;
+    for (wchar_t c : num) {
+        if (iswdigit(c)) { digits += c; ++group; }
+        else if (mult > 1) digits += L'.';
+        else { if (separated && group != 3) return false; separated = true; group = 0; }
+    }
+    if (digits.empty() || digits.size() > 15 || (mult == 1 && separated && group != 3)) return false;
+    value = (long long)(wcstod(digits.c_str(), NULL) * mult + 0.5);
+    return true;
+}
+
+// Captures the top centre of Roblox, keeps only green pixels, enlarges them and reads the text
+static bool ReadMoney(long long& value, std::wstring& note) {
+    std::vector<BYTE> out;
+    int ow = 0, oh = 0;
+    {
+        std::lock_guard<std::recursive_mutex> noMacro(g_inputActionMutex);
+        auto wins = FindAllRobloxWindows(true);
+        if (wins.empty()) { note = L"No Roblox window found."; return false; }
+        HWND hwnd = wins.front();
+        if (IsIconic(hwnd)) { note = L"Roblox is minimized."; return false; }
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        int w = rc.right, h = rc.bottom;
+        if (w < 200 || h < 150) { note = L"Roblox window is too small."; return false; }
+        HDC screen = GetDC(NULL), mem = CreateCompatibleDC(screen);
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+        BYTE* px = NULL;
+        HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, (void**)&px, NULL, 0);
+        if (bmp) {
+            HGDIOBJ old = SelectObject(mem, bmp);
+            if (PrintWindow(hwnd, mem, 3)) {
+                GdiFlush();
+                int x0 = w / 4, cw = w / 2;
+                int ch = h / 14 > 70 ? h / 14 : 70;
+                const int k = 3, pad = 30;
+                ow = cw * k + pad * 2; oh = ch * k + pad * 2;
+                out.assign((size_t)ow * oh * 4, 255);
+                for (int y = 0; y < ch * k; ++y)
+                    for (int x = 0; x < cw * k; ++x) {
+                        const BYTE* s = px + ((size_t)(y / k) * w + x0 + x / k) * 4;
+                        int b = s[0], g = s[1], r = s[2];
+                        if (g > 80 && g * 10 > r * 14 && g * 100 > b * 115)
+                            memset(&out[((size_t)(y + pad) * ow + x + pad) * 4], 0, 3);
+                    }
+            }
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+        }
+        DeleteDC(mem);
+        ReleaseDC(NULL, screen);
+    }
+    if (out.empty()) { note = L"Could not capture Roblox."; return false; }
+    std::wstring text = OcrText(out, ow, oh);
+    if (!ParseMoney(text, value)) { note = L"Could not read the balance. Text seen: \"" + text + L"\""; return false; }
+    return true;
+}
+
+static std::wstring Money(long long v, bool sign = false) {
+    std::wstring d = std::to_wstring(v < 0 ? -v : v);
+    for (int i = (int)d.size() - 3; i > 0; i -= 3) d.insert(i, L",");
+    return std::wstring(v < 0 ? L"-" : (sign ? L"+" : L"")) + L"$" + d;
+}
+
+static std::string MakeGraph(const std::vector<std::pair<double, long long>>& pts) {
+    using namespace Gdiplus;
+    const int W = 800, H = 400, L = 130, R = 20, T = 40, B = 40;
+    Bitmap img(W, H, PixelFormat32bppARGB);
+    Graphics g(&img);
+    g.Clear(Color(255, 30, 31, 34));
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    long long base = pts.front().second, lo = 0, hi = 0;
+    for (auto& p : pts) { long long e = p.second - base; if (e < lo) lo = e; if (e > hi) hi = e; }
+    if (hi == lo) hi = lo + 1;
+    double maxT = pts.back().first > 0 ? pts.back().first : 1;
+    Font font(L"Segoe UI", 12);
+    SolidBrush white(Color(255, 220, 220, 220));
+    Pen grid(Color(255, 70, 72, 78), 1), line(Color(255, 60, 200, 100), 3);
+    g.DrawString(L"Earned this session", -1, &font, PointF((REAL)L, 10), &white);
+    for (int i = 0; i <= 4; ++i) {
+        REAL y = (REAL)(H - B - (H - T - B) * i / 4);
+        g.DrawLine(&grid, (REAL)L, y, (REAL)(W - R), y);
+        std::wstring label = Money(lo + (hi - lo) * i / 4);
+        g.DrawString(label.c_str(), -1, &font, PointF(5, y - 10), &white);
+    }
+    std::wstring span = std::to_wstring((int)(maxT + 0.5)) + L" min";
+    g.DrawString(span.c_str(), -1, &font, PointF((REAL)(W - 90), (REAL)(H - 30)), &white);
+    std::vector<PointF> line_pts;
+    for (auto& p : pts)
+        line_pts.emplace_back((REAL)(L + (W - L - R) * p.first / maxT),
+            (REAL)(H - B - (double)(H - T - B) * (p.second - base - lo) / (hi - lo)));
+    if (line_pts.size() > 1) g.DrawLines(&line, line_pts.data(), (INT)line_pts.size());
+    std::string png;
+    IStream* stream = NULL;
+    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream))) return png;
+    const CLSID pngId = { 0x557cf406, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+    HGLOBAL mm = NULL;
+    STATSTG st = {};
+    if (img.Save(stream, &pngId, NULL) == Ok && SUCCEEDED(GetHGlobalFromStream(stream, &mm)) && SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME))) {
+        const char* data = (const char*)GlobalLock(mm);
+        if (data) { png.assign(data, (size_t)st.cbSize.QuadPart); GlobalUnlock(mm); }
+    }
+    stream->Release();
+    return png;
+}
+
+std::string WideToUtf8(const std::wstring& input);
+static void PostMoneyReport(const std::wstring& message, const std::string& png) {
+    std::wstring url = GetDiscordWebhookUrlCopy();
+    if (!IsDiscordWebhookUrl(url)) return;
+    wchar_t host[256] = {}, path[2048] = {};
+    URL_COMPONENTSW uc = {};
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host; uc.dwHostNameLength = _countof(host);
+    uc.lpszUrlPath = path;  uc.dwUrlPathLength = _countof(path);
+    if (!InternetCrackUrlW(url.c_str(), 0, 0, &uc)) return;
+    std::string json = "{\"content\":\"";
+    for (char c : WideToUtf8(message)) {
+        if (c == '\n') json += "\\n";
+        else { if (c == '"' || c == '\\') json += '\\'; json += c; }
+    }
+    json += "\"}";
+    const std::string b = "----AntiAfkMoney51c2";
+    std::string body = "--" + b + "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n" + json + "\r\n";
+    if (!png.empty())
+        body += "--" + b + "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"earnings.png\"\r\nContent-Type: image/png\r\n\r\n" + png + "\r\n";
+    body += "--" + b + "--\r\n";
+    HINTERNET net = InternetOpenW(L"AntiAFK-RBX/4.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    if (!net) return;
+    HINTERNET con = InternetConnectW(net, host, uc.nPort, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    HINTERNET req = con ? HttpOpenRequestW(con, L"POST", path, NULL, NULL, NULL,
+        INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0) : NULL;
+    if (req) {
+        const wchar_t* head = L"Content-Type: multipart/form-data; boundary=----AntiAfkMoney51c2\r\n";
+        HttpSendRequestW(req, head, (DWORD)-1, (LPVOID)body.data(), (DWORD)body.size());
+        InternetCloseHandle(req);
+    }
+    if (con) InternetCloseHandle(con);
+    InternetCloseHandle(net);
+}
+
+// report=false only records the starting balance
+static void MoneyUpdate(bool report, uint64_t session) {
+    std::thread([report, session]() {
+#ifdef _MSC_VER
+        try { winrt::init_apartment(); } catch (...) {}
+#endif
+        static std::mutex m;
+        static uint64_t current = 0;
+        static std::vector<std::pair<double, long long>> pts;
+        std::lock_guard<std::mutex> lock(m);
+        if (current != session) { current = session; pts.clear(); }
+        long long v = 0;
+        std::wstring note;
+        if (!ReadMoney(v, note)) {
+            if (report) PostMoneyReport(L"**Retail Tycoon 2**\n" + note, "");
+            return;
+        }
+        long long previous = pts.empty() ? v : pts.back().second;
+        pts.push_back({ (GetTickCount64() - session) / 60000.0, v });
+        if (!report) return;
+        std::wstring msg = L"**Retail Tycoon 2 money statistics**\nBalance: " + Money(v)
+            + L"\nSince last reading: " + Money(v - previous, true)
+            + L"\nSince first reading this session: " + Money(v - pts.front().second, true);
+        PostMoneyReport(msg, MakeGraph(pts));
+    }).detach();
+}
+
+static void TestMoneyReading() {
+    std::thread([]() {
+#ifdef _MSC_VER
+        try { winrt::init_apartment(); } catch (...) {}
+#endif
+        long long v = 0;
+        std::wstring note;
+        if (ReadMoney(v, note)) note = L"Balance read: " + Money(v);
+        MessageBoxW(NULL, note.c_str(), L"Money reading test", MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
+    }).detach();
+}
+
 static void MacroEngine_RunPendingReconnectMacros() {
     if (g_stopThread.load() || !g_isAfkStarted.load() || !g_autoReconnect.load() || g_reconnectCheckAbort.load()) {
         std::lock_guard<std::mutex> lock(g_reconnectMacroDelayMutex);
@@ -13444,6 +13675,8 @@ void SaveSettings()
         RegSetValueEx(hKey, L"ReconnectScreenshot", 0, REG_DWORD, (const BYTE*)&shot, sizeof(DWORD));
         DWORD hbShot = g_heartbeatShotEnabled.load() ? 1 : 0;
         RegSetValueEx(hKey, L"HeartbeatScreenshot", 0, REG_DWORD, (const BYTE*)&hbShot, sizeof(DWORD));
+        DWORD money = g_moneyStats.load() ? 1 : 0;
+        RegSetValueEx(hKey, L"MoneyStatistics", 0, REG_DWORD, (const BYTE*)&money, sizeof(DWORD));
         RegSetValueEx(hKey, L"DiscordNotifyReset", 0, REG_DWORD, (const BYTE*)&discordNotifyReset, sizeof(DWORD));
         RegSetValueEx(hKey, L"DiscordNotifyErrors", 0, REG_DWORD, (const BYTE*)&discordNotifyErrors, sizeof(DWORD));
         {
@@ -13780,6 +14013,9 @@ bool LoadSettings()
         DWORD hbShot = 0;
         RegQueryValueEx(hKey, L"HeartbeatScreenshot", NULL, NULL, (LPBYTE)&hbShot, &dataSize); dataSize = sizeof(DWORD);
         g_heartbeatShotEnabled = hbShot != 0;
+        DWORD money = 0;
+        RegQueryValueEx(hKey, L"MoneyStatistics", NULL, NULL, (LPBYTE)&money, &dataSize); dataSize = sizeof(DWORD);
+        g_moneyStats = money != 0;
         RegQueryValueEx(hKey, L"DiscordNotifyReset", NULL, NULL, (LPBYTE)&discordNotifyReset, &dataSize); dataSize = sizeof(DWORD);
         RegQueryValueEx(hKey, L"DiscordNotifyErrors", NULL, NULL, (LPBYTE)&discordNotifyErrors, &dataSize); dataSize = sizeof(DWORD);
         RegQueryValueEx(hKey, L"DiscordNotifyMacro", NULL, NULL, (LPBYTE)&discordNotifyMacro, &dataSize); dataSize = sizeof(DWORD);
@@ -19743,6 +19979,10 @@ struct MainUIData {
     RECT reconnectShotRect = { 0 };
     RECT heartbeatShotRect = { 0 };
     RECT testShotRect = { 0 };
+    RECT gameNoteRect = { 0 };
+    RECT gameRetailRect = { 0 };
+    RECT moneyToggleRect = { 0 };
+    RECT moneyTestRect = { 0 };
     RECT crashWatchdogToggleRect = { 0 };
     RECT discordDisableEmbedToggleRect = { 0 };
     RECT discordMentionOnErrorsToggleRect = { 0 };
@@ -24360,6 +24600,14 @@ title = L"CPU Limit %";
         InvalidateRect(hwnd, NULL, FALSE);
         };
 
+    if (pData->currentPage == 6) {
+        if (PtInRect(&pData->gameRetailRect, pt)) g_retailExpanded = !g_retailExpanded;
+        else if (g_retailExpanded && PtInRect(&pData->moneyToggleRect, pt)) SendMessage(g_hwnd, WM_COMMAND, ID_MONEY_TOGGLE, 0);
+        else if (g_retailExpanded && PtInRect(&pData->moneyTestRect, pt)) TestMoneyReading();
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
+
     if (pData->currentPage == 5) {
         const bool webhookEnabled = g_discordWebhookEnabled.load();
         RECT toggleHitbox; MainUI_Paint_DrawToggleGetHitbox(pData->discordWebhookEnableToggleRect, &toggleHitbox);
@@ -26978,6 +27226,17 @@ bool MainUI_Paint_DrawContent(HDC hdc, const RECT& clientRect, MainUIData* pData
         }
         pData->activityLogToggleRect = { 0, botTop, halfW, botBottom };
         pData->resetStatsButtonRect = { halfW, botTop, clientRect.right, botBottom };
+        } else if (pData->currentPage == 6) { // Games
+            pData->gameNoteRect = { 0, y, clientRect.right, y + 26 };
+            y += 26;
+            pData->gameRetailRect = { 0, y, clientRect.right, y + rowH };
+            y += rowH + vGap;
+            pData->moneyToggleRect = pData->moneyTestRect = { 0, 0, 0, 0 };
+            if (g_retailExpanded) {
+                pData->moneyToggleRect = { ctrlStartX, y, ctrlEndX, y + rowH };
+                y += rowH + vGap;
+                pData->moneyTestRect = { ctrlStartX, y, ctrlEndX, y + rowH };
+            }
         } else if (pData->currentPage == 5) { // Discord
             const int noteH = 26;
             const int buttonGap = 0;
@@ -28812,6 +29071,16 @@ bool MainUI_Paint_DrawContent(HDC hdc, const RECT& clientRect, MainUIData* pData
             g.FillRectangle(&resetSepBrush, (REAL)pData->resetStatsButtonRect.left, (REAL)pData->resetStatsButtonRect.top, 1.0f, (REAL)(pData->resetStatsButtonRect.bottom - pData->resetStatsButtonRect.top));
             g.SetPixelOffsetMode(oldOffset);
             g.SetSmoothingMode(oldSmooth);
+        }
+    }
+    else if (pData->currentPage == 6) { // Games
+        Font noteFont(hdc, pData->hFontSmall);
+        SolidBrush noteBrush(Color(255, 140, 140, 140));
+        g.DrawString(L"Game specific settings", -1, &noteFont, PointF(16.0f, (REAL)pData->gameNoteRect.top + 6), &noteBrush);
+        MainUI_Paint_DrawListActionRow(hdc, pData->gameRetailRect, pData->hFontText, L"Retail Tycoon 2", false, false, L"\uE7FC", false, NULL, g_retailExpanded ? L"hide" : L"open", true);
+        if (g_retailExpanded) {
+            MainUI_Paint_DrawToggle(hdc, pData->moneyToggleRect, pData->hFontText, L"Money Statistics", g_moneyStats.load(), false, g_moneyStats.load() ? 1.0f : 0.0f, false, L"\uE9D2", true);
+            MainUI_Paint_DrawListActionRow(hdc, pData->moneyTestRect, pData->hFontText, L"Test money reading", false, false, L"\uE721", false, NULL, L"test", true);
         }
     }
     else if (pData->currentPage == 5) { // Discord
@@ -31397,6 +31666,7 @@ LRESULT CALLBACK MainUIWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         pData->navItems.push_back({ L"Advanced", L"\xE713", {0, 0, 0, 0}, 0.0f });
         pData->navItems.push_back({ L"Statistics", L"\xE9D2", {0, 0, 0, 0}, 0.0f });
         pData->navItems.push_back({ L"Webhook", L"\xE8BD", {0, 0, 0, 0}, 0.0f });
+        pData->navItems.push_back({ L"Games", L"\xE7FC", {0, 0, 0, 0}, 0.0f });
 
 
         pData->hCursorHand = LoadCursor(NULL, IDC_HAND);
@@ -35298,6 +35568,14 @@ void main_thread(bool arg_tray, bool startAfkOnce)
 
                 g_cv.wait_for(lock, std::chrono::milliseconds(waitInterval), [] { return g_stopThread.load() || g_updateInterval.load() || !g_isAfkStarted.load(); });
                 if (g_updateInterval.load()) break;
+                {
+                    static uint64_t moneySession = 0;
+                    uint64_t session = g_afkStartTime.load();
+                    if (g_moneyStats.load() && session != 0 && session != moneySession) {
+                        moneySession = session;
+                        MoneyUpdate(false, session);
+                    }
+                }
                 if (g_discordNotifyHeartbeat.load() && g_discordWebhookEnabled.load()) {
                     int hbMin = g_discordHeartbeatIntervalMin.load();
                     if (hbMin > 0) {
@@ -35308,6 +35586,7 @@ void main_thread(bool arg_tray, bool startAfkOnce)
                         } else if (now - last >= (uint64_t)hbMin * 60000) {
                             g_lastHeartbeatSend = now;
                             QueueDiscordWebhookEvent(DiscordWebhookEvent::Heartbeat, L"", false);
+                            if (g_moneyStats.load()) MoneyUpdate(true, g_afkStartTime.load());
                             if (g_heartbeatShotEnabled.load()) {
                                 std::thread([]() {
                                     for (HWND w : FindAllRobloxWindows(true)) SendRobloxScreenshot(w);
@@ -37817,6 +38096,10 @@ case ID_AUTO_RESET:
             ShowStatusBarOverlay(g_ramCleanerAutoStart.load() ? L"Auto RAM Cleaner enabled" : L"Auto RAM Cleaner disabled", 1700, g_hMainUiWnd && IsWindow(g_hMainUiWnd) ? g_hMainUiWnd : hwnd);
             break;
         }
+        case ID_MONEY_TOGGLE:
+            g_moneyStats = !g_moneyStats.load();
+            SaveSettings();
+            break;
         case ID_SCREENSHOT_TEST:
             TestRobloxScreenshot();
             break;
