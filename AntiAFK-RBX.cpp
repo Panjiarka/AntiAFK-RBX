@@ -36,14 +36,6 @@ const wchar_t* g_Version = L"v.4.1.0";
 #include <cmath>
 #include <winreg.h>
 #include <WinInet.h>
-#ifdef _MSC_VER
-#undef GetCurrentTime
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Graphics.Imaging.h>
-#include <winrt/Windows.Media.Ocr.h>
-#include <winrt/Windows.Storage.Streams.h>
-#pragma comment(lib, "windowsapp")
-#endif
 #include <gdiplus.h>
 #include <fstream>
 #include <sstream>
@@ -7293,52 +7285,149 @@ static void TestRobloxScreenshot() {
 }
 
 // ---- Retail Tycoon 2: money statistics ----
-static std::wstring OcrText(const std::vector<BYTE>& bgra, int w, int h, std::wstring& error) {
-#ifdef _MSC_VER
-    try {
-        using namespace winrt::Windows::Graphics::Imaging;
-        winrt::Windows::Storage::Streams::DataWriter writer;
-        writer.WriteBytes(winrt::array_view<const uint8_t>(bgra.data(), bgra.data() + bgra.size()));
-        auto bitmap = SoftwareBitmap::CreateCopyFromBuffer(writer.DetachBuffer(), BitmapPixelFormat::Bgra8, w, h);
-        auto engine = winrt::Windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages();
-        if (!engine) { error = L"Windows has no text recognition language installed."; return L""; }
-        return std::wstring(engine.RecognizeAsync(bitmap).get().Text().c_str());
-    } catch (const winrt::hresult_error& e) {
-        error = L"Windows text recognition failed: " + std::wstring(e.message().c_str());
-    } catch (...) { error = L"Windows text recognition failed."; }
-#endif
-    return L"";
+// character, width/height x100, 10x16 coverage (0-9)
+static const struct { char c; int aspect; const char* px; } kGlyphs[] = {
+    { '$', 52, "0000882000000089600004889998301999546930895200121099500000009987700000167999731000233999710000017991000000399622210249929996499961388899851000008800000000880000" },
+    { '$', 46, "0003940000000394000003599995301999999991998400041099840000006997310000049997620000026899400000027996000000079965000048999999999971349999951000039400000003940000" },
+    { '$', 46, "0003993000000399300001599995301799999996999830466199960000006999631000049999761000267999940000169999020000699968400389999999999971349999951000039930000001693000" },
+    { '$', 48, "0000391000000259310000499998611698555692299800001029980000001799741000005999831000025999810000035996000000199901100029986995558992036999963000025930000000391000" },
+    { '$', 48, "0001991000000399300003699996302999999971899811273099980000006999741000168999831000288999810000279996000000899937311599949999999961268999940000139930000001991000" },
+    { '0', 63, "0016996100059999995019965569916961003996995000159996000004999600000499960000049996000004999600000499994000049999510015996995103996199955699105999999500059999500" },
+    { '0', 67, "0016996100039999994005976679911993003995699300169999610004999950000499995000049999500004999950000499996100049969930016991996103995059976799103999999400016996100" },
+    { '0', 72, "0018998100017999971016998899612998338992699400499699910019999991001999999100199999910019999991001999999300399969980089962998338992169988996101799997100018998100" },
+    { '0', 67, "0039995200028999982028963499503994005992598000389399800008939980000898998000089999800008999980000898998000089359800038933994005992289944995002899998200039995200" },
+    { '0', 67, "0025995200028999982028999999823998228993599500599599950059999995005999999500599999950059999995005999999500599959950059953998228993289999998202899998200025995200" },
+    { '1', 37, "0000111861000379999902599999996899559999998213999900000399990000039999000003999900000399990000039999000003999900000399990000039999000003999900000399990000039999" },
+    { '1', 37, "0000111899000379999944599999999999999999998224999900000399990000039999000003999900000399990000039999000003999900000399990000039999000003999900000399990000039999" },
+    { '1', 61, "0011593000039999300019999930000556993000000399300000039930000003993000000399300000039930000003993000000399300000039930000003993000666799766699999999999999999999" },
+    { '1', 61, "0114999200199999920019999992000556999200000399920000039992000003999200000399920000039992000003999200000399920000039992000003999200666799976699999999999999999999" },
+    { '1', 60, "0227996000199999600019999960000227996000000699600000069960000006996000000699600000069960000006996000000699600000069960000006996000444799744499999999999999999999" },
+    { '1', 65, "0123998000169999800029999980002999998000000899800000089980000008998000000899800000089980000008998000000899800000089980002228998222999999999999999999999999999999" },
+    { '2', 67, "0159996100399999994069866799911530016991000000399100000039910000003991000001894000000998300000298300000288400000279400000279500000179976666679999999999999999999" },
+    { '2', 72, "0079992100259999971099967999616960279992141002899200000089920000049992000006995000004999400003999500002999600002799710001799720000799986666699999999999999999999" },
+    { '2', 62, "0128998210169999994079933389812730006993000000199900000019990000002993000002897100000699400000399610000499600000499610000489930000499973333399999999999999999999" },
+    { '2', 67, "0139995200179999982079999999502870089992031003999300000399930000039982000005995000004998200003999700000699710000599820000499920000499999999999999999999999999999" },
+    { '3', 67, "0159996100199999994019866679911530003991000000399100000179910005779940004999950000488899400000018993000000279900000004995530002799998666799439999999400159999500" },
+    { '3', 72, "0018998100059999995017996899920254038992000000899200000499920006789950000899970000078999500000049994000000599902100019991764035999799968999449999999500179998100" },
+    { '3', 62, "0128998210169999996129933389920430001999000000199900000059940001169982000899960000089998300001168982000000199900000019992400001999999333899759999999610279998210" },
+    { '3', 62, "0279998210599999996199999999922730008999000000899600000499920018899940006999960000699998610011169993000000899900000089997730008999999999999259999999610279998210" },
+    { '4', 74, "0000006800000005980000003998000002877800000496580000298058000089305800028710580005950058002881005800899888998877777789870000005930000000580000000058000000005800" },
+    { '4', 72, "0000018940000039994000005999400004978940000893894000497189400069608940049810894029910089404993228952999999999955555589960000008961000000894000000089400000008940" },
+    { '4', 78, "0000699950000179995000049999500016969950005993995000899399500499439950059603995039950399509982249962999999999999999999994444459974000003995000000399500000039950" },
+    { '4', 75, "0000179960000059996000009999600005949960003982996000596099600499209960069400996039820099605974449974999999999999999999990000009960000000996000000099600000009960" },
+    { '4', 80, "0000699970000179997000069999700008999970004993997000697399700598139970079703997039932499716999999996999999999999999999990000039970000003997000000399700000039970" },
+    { '5', 67, "1999999991199999999119976666611993000000199300000019935500001998997720199999998103400189920000002899000000049900000016995300003995986666799139999999400499996100" },
+    { '5', 67, "1999999991199999999119997666611999200000199920000019997663001999999871199999999103830889990000003999000000399913000039996852056999999769999439999999400159996100" },
+    { '5', 62, "2999999992299999999229933333312991000000299100000029910000002998888110299999996116533389920100002998000000199900000019996000001999995333898159999998200279998100" },
+    { '5', 70, "3999999950399999995039999999503996222210399512100039977963003999999830399999998204600289940000005999000000599900000059949932249993999999997259999998201289995200" },
+    { '6', 68, "0000118940000499994000399655200389710000049810000029980000002998222210299985896169942049929991001997999100039929910004982993001992169855599201799999610018998110" },
+    { '6', 67, "0011899940016999999105997666611996100000199300000069930640009965798771999999999199981038999982000499996100049969930004991996102799059976799401699999400016999500" },
+    { '6', 72, "0012999710017999999216999769712998520520299800000079930000009991377730999889998299998899939998006999999800199969980019992998305999169986999401799999500018998100" },
+    { '6', 67, "0005999810004999997104994338612995000000398300000079800000009981688210998699997199973379939981001893998000089959800008993994000894289943698202899998200025999300" },
+    { '6', 67, "0005999821004999999304999999932999300640399710000079950000009996188710999999997199999999979999316999999500599959950059992998205999059999999302899999710025999310" },
+    { '7', 67, "9999999999999999999966666679960000016961000002961000000794000000697100000089600000069800000006980000000698000000279800000059930000005990000000599000000059900000" },
+    { '7', 67, "9999999999999999999966666679960000016991000006996100000996100000699400000089940000069960000006996000000699600000279830000059980000005998000000599800000059980000" },
+    { '7', 65, "9999999999999999999944444449950000006950000006983000001794000000398000000189800000019910000004991000000899100000089500000008930000002993000000699300000069930000" },
+    { '7', 70, "9999999999999999999999999999952222249993000004994000003998000000699400000389910000049940000016994000001999400000199710000019960000004996000000899600000089960000" },
+    { '8', 63, "0016999500059997995019965169956961001699995000049929930039981795225971039999993016964599611993005997895000059999500004999961000499599611579519997799910159999510" },
+    { '8', 67, "0016999510049999999119997679941996102799199300049919971004940499702840005998850004988899403993018993998200279999500004999972002799499766799904999999930059999510" },
+    { '8', 72, "0079998100059999994049996699619995005992999100199249950019922999406950017998970005998999504996379994999100599999910019999995305999499986999405999999500018999700" },
+    { '8', 67, "0139999300179999982039963369829980000893698000089339930008610599315940008999950003977996303881139982998000399599800008999980000899799633699317999999710139999310" },
+    { '8', 67, "0039999300028999982028999999823998228993399500599339950059930599839950008999980003999999303895189983998000599999800059999994005999799999999317999999710139999310" },
+    { '9', 63, "0016996100059999995019965569956961003999995000159999400004999961001699699644699916999999990122225999000000399200000049810000049930155559971019999971001999311000" },
+    { '9', 67, "0059996100049999994049976679919972003995995000169999500004999982002899299888899918999954990047760499000000169900000039960230016991178667995019999995100159996000" },
+    { '9', 72, "0018998100059999971049996899619995038992999100899699910089999996008999399988999928999889990377731999000000399700000089920250258992179679996129999997100179992100" },
+    { '9', 67, "0139995200179999982039963499509980005992998000389399800008939981005998799735999917999968990178811893000000289300000059930000028960168339994039999994001289972000" },
+    { '9', 67, "0139995200059999982028999999509995028992999500599599950059999996006999799955999939999999990589966999001660599700000179930050039992399999994039999994001289995000" },
+};
+// Matches one blob (its own bounding box) against the glyph templates. Returns 0 if nothing fits clearly.
+static char MatchGlyph(const std::vector<unsigned char>& m, int w, int h) {
+    float cell[160];
+    for (int cy = 0; cy < 16; ++cy)
+        for (int cx = 0; cx < 10; ++cx) {
+            double x0 = cx * w / 10.0, x1 = (cx + 1) * w / 10.0, y0 = cy * h / 16.0, y1 = (cy + 1) * h / 16.0, sum = 0;
+            for (int y = (int)y0; y < h && y < y1; ++y)
+                for (int x = (int)x0; x < w && x < x1; ++x)
+                    if (m[(size_t)y * w + x])
+                        sum += ((std::min)(x1, x + 1.0) - (std::max)(x0, (double)x)) * ((std::min)(y1, y + 1.0) - (std::max)(y0, (double)y));
+            cell[cy * 10 + cx] = (float)(sum / ((x1 - x0) * (y1 - y0)));
+        }
+    double score[128];
+    for (double& s : score) s = 1e9;
+    for (const auto& g : kGlyphs) {
+        double diff = 0;
+        for (int i = 0; i < 160; ++i) diff += std::fabs(cell[i] - (g.px[i] - '0') / 9.0f);
+        double s = diff / 160 + 0.25 * std::fabs((double)w / h - g.aspect / 100.0);
+        if (s < score[(int)g.c]) score[(int)g.c] = s;
+    }
+    char best = 0;
+    double first = 1e9, second = 1e9;
+    for (const char* c = "$0123456789"; *c; ++c) {
+        double s = score[(int)*c];
+        if (s < first) { second = first; first = s; best = *c; }
+        else if (s < second) second = s;
+    }
+    return (first < 0.22 && second - first > 0.015) ? best : 0;
 }
 
-static bool ParseMoney(const std::wstring& text, long long& value) {
-    std::wstring t;
-    for (wchar_t c : text) if (!iswspace(c)) t += c;
-    size_t p = t.find_last_of(L"$S");
-    if (p == std::wstring::npos) return false;
-    std::wstring num;
-    double mult = 1;
-    for (size_t i = p + 1; i < t.size(); ++i) {
-        wchar_t c = t[i];
-        if (c == L'O' || c == L'o') c = L'0';
-        if (c == L'l' || c == L'I') c = L'1';
-        if (iswdigit(c) || c == L',' || c == L'.') num += c;
-        else {
-            if (c == L'K' || c == L'k') mult = 1e3;
-            if (c == L'M') mult = 1e6;
-            if (c == L'B') mult = 1e9;
-            break;
+// Reads "$1,234,567" from a mask (non-zero = green pixel). Fails instead of guessing.
+static bool ReadDigits(const std::vector<unsigned char>& mask, int w, int h, long long& value) {
+    struct Blob { int x0, y0, x1, y1; std::vector<unsigned char> m; };
+    std::vector<Blob> blobs;
+    std::vector<unsigned char> seen((size_t)w * h, 0);
+    std::vector<int> part;
+    for (int start = 0; start < w * h; ++start) {
+        if (!mask[start] || seen[start]) continue;
+        part.assign(1, start);
+        seen[start] = 1;
+        Blob b = { w, h, 0, 0, {} };
+        for (size_t i = 0; i < part.size(); ++i) { // 8-connected flood fill
+            int x = part[i] % w, y = part[i] / w;
+            b.x0 = (std::min)(b.x0, x); b.x1 = (std::max)(b.x1, x + 1);
+            b.y0 = (std::min)(b.y0, y); b.y1 = (std::max)(b.y1, y + 1);
+            for (int ny = (std::max)(y - 1, 0); ny <= (std::min)(y + 1, h - 1); ++ny)
+                for (int nx = (std::max)(x - 1, 0); nx <= (std::min)(x + 1, w - 1); ++nx) {
+                    int n = ny * w + nx;
+                    if (mask[n] && !seen[n]) { seen[n] = 1; part.push_back(n); }
+                }
         }
+        if (part.size() < 4) continue; // specks
+        int bw = b.x1 - b.x0;
+        b.m.assign((size_t)bw * (b.y1 - b.y0), 0);
+        for (int p : part) b.m[(size_t)(p / w - b.y0) * bw + (p % w - b.x0)] = 1;
+        blobs.push_back(std::move(b));
     }
-    std::wstring digits;
-    int group = 0; bool separated = false;
-    for (wchar_t c : num) {
-        if (iswdigit(c)) { digits += c; ++group; }
-        else if (mult > 1) digits += L'.';
-        else { if (separated && group != 3) return false; separated = true; group = 0; }
+    std::sort(blobs.begin(), blobs.end(), [](const Blob& a, const Blob& b) { return a.x0 < b.x0; });
+
+    bool found = false;
+    for (size_t s = 0; s < blobs.size(); ++s) {
+        const Blob& d = blobs[s];
+        int H = d.y1 - d.y0;
+        if (H < 12 || MatchGlyph(d.m, d.x1 - d.x0, H) != '$') continue;
+        long long v = 0;
+        int right = d.x1, digits = 0, group = 0;
+        bool commas = false, bad = false;
+        for (size_t i = s + 1; i < blobs.size() && !bad; ++i) {
+            const Blob& c = blobs[i];
+            if (c.y1 <= d.y0 || c.y0 >= d.y1) continue; // above or below the money line
+            if (c.x0 - right > H * 6 / 10) break;
+            int cw = c.x1 - c.x0, ch = c.y1 - c.y0;
+            if (ch * 100 < H * 45) { // comma: small and low
+                if ((c.y0 + c.y1) / 2 < d.y0 + H * 6 / 10 || !digits || (commas ? group != 3 : group > 3)) bad = true;
+                commas = true; group = 0;
+            } else {
+                char m = MatchGlyph(c.m, cw, ch);
+                if (m < '0' || m > '9' || ch * 100 < H * 65 || ch > H || ++digits > 15) bad = true;
+                else { v = v * 10 + (m - '0'); ++group; }
+            }
+            right = c.x1;
+        }
+        if (bad || !digits || (commas ? group != 3 : digits > 3)) continue;
+        if (found && v != value) return false; // two different readings
+        value = v;
+        found = true;
     }
-    if (digits.empty() || digits.size() > 15 || (mult == 1 && separated && group != 3)) return false;
-    value = (long long)(wcstod(digits.c_str(), NULL) * mult + 0.5);
-    return true;
+    return found;
 }
 
 static std::string BgraToPng(std::vector<BYTE>& px, int w, int h) {
@@ -7357,7 +7446,7 @@ static std::string BgraToPng(std::vector<BYTE>& px, int w, int h) {
     return png;
 }
 
-// Captures the top centre of Roblox and reads it: green pixels only first, then the plain picture
+// Captures the top centre of Roblox and reads the green balance with the built-in digit reader
 static bool ReadMoney(long long& value, std::wstring& note, std::string* seen = NULL) {
     std::vector<BYTE> crop;
     int cw = 0, ch = 0, winW = 0, winH = 0;
@@ -7404,33 +7493,24 @@ static bool ReadMoney(long long& value, std::wstring& note, std::string* seen = 
     }
     if (crop.empty()) { note = L"Could not capture Roblox."; return false; }
 
-    const int tries[][2] = { { 2, 1 }, { 3, 1 }, { 1, 1 }, { 2, 0 }, { 3, 0 } }; // { enlargement, green only }
-    std::wstring lastText, error;
+    std::vector<unsigned char> mask((size_t)cw * ch);
     int green = 0;
-    for (auto& t : tries) {
-        int k = t[0];
-        const int pad = 30;
-        int ow = cw * k + pad * 2, oh = ch * k + pad * 2;
-        if (ow > 2500) continue; // Windows OCR rejects images over 2600 px
-        std::vector<BYTE> out((size_t)ow * oh * 4, 255);
-        green = 0;
-        for (int y = 0; y < ch * k; ++y)
-            for (int x = 0; x < cw * k; ++x) {
-                const BYTE* src = &crop[((size_t)(y / k) * cw + x / k) * 4];
-                BYTE* dst = &out[((size_t)(y + pad) * ow + x + pad) * 4];
-                int b = src[0], g = src[1], r = src[2];
-                bool isGreen = g > 80 && g * 10 > r * 14 && g * 100 > b * 115;
-                if (isGreen) ++green;
-                if (!t[1]) memcpy(dst, src, 3);
-                else if (isGreen) memset(dst, 0, 3);
-            }
-        if (seen && seen->empty()) *seen = BgraToPng(out, ow, oh);
-        std::wstring text = OcrText(out, ow, oh, error);
-        if (ParseMoney(text, value)) return true;
-        if (!text.empty()) lastText = text;
+    for (size_t i = 0; i < mask.size(); ++i) {
+        int b = crop[i * 4], g = crop[i * 4 + 1], r = crop[i * 4 + 2];
+        mask[i] = g > 80 && g * 10 > r * 14 && g * 100 > b * 115;
+        green += mask[i];
     }
-    note = !error.empty() ? error : L"Could not read the balance. Text seen: \"" + lastText + L"\"";
-    note += L"\nWindow " + std::to_wstring(winW) + L"x" + std::to_wstring(winH) + L", green pixels " + std::to_wstring(green);
+    if (seen) { // what the reader sees: black on white, enlarged 2x
+        const int k = 2, pad = 30;
+        int ow = cw * k + pad * 2, oh = ch * k + pad * 2;
+        std::vector<BYTE> out((size_t)ow * oh * 4, 255);
+        for (int y = 0; y < ch * k; ++y)
+            for (int x = 0; x < cw * k; ++x)
+                if (mask[(size_t)(y / k) * cw + x / k]) memset(&out[((size_t)(y + pad) * ow + x + pad) * 4], 0, 3);
+        *seen = BgraToPng(out, ow, oh);
+    }
+    if (ReadDigits(mask, cw, ch, value)) return true;
+    note = L"Could not read the balance.\nWindow " + std::to_wstring(winW) + L"x" + std::to_wstring(winH) + L", green pixels " + std::to_wstring(green);
     return false;
 }
 
@@ -7521,9 +7601,6 @@ static void PostMoneyReport(const std::wstring& message, const std::string& png)
 // report=false only records the starting balance
 static void MoneyUpdate(bool report, uint64_t session) {
     std::thread([report, session]() {
-#ifdef _MSC_VER
-        try { winrt::init_apartment(); } catch (...) {}
-#endif
         static std::mutex m;
         static uint64_t current = 0;
         static std::vector<std::pair<double, long long>> pts;
@@ -7547,9 +7624,6 @@ static void MoneyUpdate(bool report, uint64_t session) {
 
 static void TestMoneyReading() {
     std::thread([]() {
-#ifdef _MSC_VER
-        try { winrt::init_apartment(); } catch (...) {}
-#endif
         long long v = 0;
         std::wstring note;
         std::string seen;
