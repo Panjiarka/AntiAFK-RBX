@@ -279,6 +279,7 @@ using namespace std::chrono_literals;
 #define ID_RAM_CLEANER_RUNTIME_TOGGLE 1346
 #define ID_INTERVAL_MACRO_TOGGLE 1349
 #define ID_SCREENSHOT_TOGGLE 1990
+#define ID_HEARTBEAT_SHOT_TOGGLE 1991
 #define ID_RECONNECT_INTERVAL_OFF 1371
 #define ID_RECONNECT_INTERVAL_30 1372
 #define ID_RECONNECT_INTERVAL_60 1373
@@ -457,6 +458,7 @@ std::atomic<int> g_intervalMacroGen(0);
 std::mutex g_intervalMacroThreadMutex;
 std::atomic<int> g_reconnectMacroDelaySec(60);
 std::atomic<bool> g_screenshotEnabled(false);
+std::atomic<bool> g_heartbeatShotEnabled(false);
 std::mutex g_reconnectMacroDelayMutex;
 struct ReconnectMacroPendingRecord {
     DWORD pid = 0;
@@ -7188,8 +7190,8 @@ bool CheckForAutoReconnectNoFocus(HWND hRobloxWnd)
 }
 
 // Screenshot the Roblox window after a reconnect and send it to the Discord webhook
-static void SendReconnectScreenshot(HWND hwnd) {
-    if (!g_discordWebhookEnabled.load() || !g_screenshotEnabled.load()) return;
+static void SendRobloxScreenshot(HWND hwnd) {
+    if (!g_discordWebhookEnabled.load()) return;
     std::wstring url = GetDiscordWebhookUrlCopy();
     if (!IsDiscordWebhookUrl(url) || !IsWindow(hwnd) || IsIconic(hwnd)) return;
 
@@ -7235,7 +7237,7 @@ static void SendReconnectScreenshot(HWND hwnd) {
 
         const std::string b = "----AntiAfkShot7f3a9c";
         std::string body = "--" + b + "\r\n"
-            "Content-Disposition: form-data; name=\"files[0]\"; filename=\"reconnect.png\"\r\n"
+            "Content-Disposition: form-data; name=\"files[0]\"; filename=\"roblox.png\"\r\n"
             "Content-Type: image/png\r\n\r\n" + png + "\r\n--" + b + "--\r\n";
 
         HINTERNET net = InternetOpenW(L"AntiAFK-RBX/4.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
@@ -7285,7 +7287,7 @@ static void MacroEngine_RunPendingReconnectMacros() {
             if (g_stopThread.load()) break;
             MacroEngine_ExecuteMacro(m, w);
         }
-        SendReconnectScreenshot(w);
+        if (g_screenshotEnabled.load()) SendRobloxScreenshot(w);
     }
 }
 
@@ -13414,6 +13416,8 @@ void SaveSettings()
         RegSetValueEx(hKey, L"DiscordNotifyReconnect", 0, REG_DWORD, (const BYTE*)&discordNotifyReconnect, sizeof(DWORD));
         DWORD shot = g_screenshotEnabled.load() ? 1 : 0;
         RegSetValueEx(hKey, L"ReconnectScreenshot", 0, REG_DWORD, (const BYTE*)&shot, sizeof(DWORD));
+        DWORD hbShot = g_heartbeatShotEnabled.load() ? 1 : 0;
+        RegSetValueEx(hKey, L"HeartbeatScreenshot", 0, REG_DWORD, (const BYTE*)&hbShot, sizeof(DWORD));
         RegSetValueEx(hKey, L"DiscordNotifyReset", 0, REG_DWORD, (const BYTE*)&discordNotifyReset, sizeof(DWORD));
         RegSetValueEx(hKey, L"DiscordNotifyErrors", 0, REG_DWORD, (const BYTE*)&discordNotifyErrors, sizeof(DWORD));
         {
@@ -13747,6 +13751,9 @@ bool LoadSettings()
         DWORD shot = 0;
         RegQueryValueEx(hKey, L"ReconnectScreenshot", NULL, NULL, (LPBYTE)&shot, &dataSize); dataSize = sizeof(DWORD);
         g_screenshotEnabled = shot != 0;
+        DWORD hbShot = 0;
+        RegQueryValueEx(hKey, L"HeartbeatScreenshot", NULL, NULL, (LPBYTE)&hbShot, &dataSize); dataSize = sizeof(DWORD);
+        g_heartbeatShotEnabled = hbShot != 0;
         RegQueryValueEx(hKey, L"DiscordNotifyReset", NULL, NULL, (LPBYTE)&discordNotifyReset, &dataSize); dataSize = sizeof(DWORD);
         RegQueryValueEx(hKey, L"DiscordNotifyErrors", NULL, NULL, (LPBYTE)&discordNotifyErrors, &dataSize); dataSize = sizeof(DWORD);
         RegQueryValueEx(hKey, L"DiscordNotifyMacro", NULL, NULL, (LPBYTE)&discordNotifyMacro, &dataSize); dataSize = sizeof(DWORD);
@@ -16858,6 +16865,7 @@ void CreateTrayMenu(bool afk)
         AppendMenu(g_hMenu, MF_STRING | MF_POPUP, (UINT_PTR)hAutomationMenu, L"Automation");
         SetMenuIconPopup(g_hMenu, hAutomationMenu, 0xE945);
     AppendMenu(hIntegrationsMenu, MF_STRING | (g_screenshotEnabled.load() ? MF_CHECKED : 0), ID_SCREENSHOT_TOGGLE, L"Reconnect Screenshot");
+    AppendMenu(hIntegrationsMenu, MF_STRING | (g_heartbeatShotEnabled.load() ? MF_CHECKED : 0), ID_HEARTBEAT_SHOT_TOGGLE, L"Heartbeat Screenshot");
         AppendMenu(g_hMenu, MF_STRING | MF_POPUP, (UINT_PTR)hIntegrationsMenu, L"Integrations");
         SetMenuIconPopup(g_hMenu, hIntegrationsMenu, 0xE774);
         AppendMenu(g_hMenu, MF_STRING | MF_POPUP, (UINT_PTR)hDiagnosticsMenu, L"Diagnostics");
@@ -35252,6 +35260,11 @@ void main_thread(bool arg_tray, bool startAfkOnce)
                         } else if (now - last >= (uint64_t)hbMin * 60000) {
                             g_lastHeartbeatSend = now;
                             QueueDiscordWebhookEvent(DiscordWebhookEvent::Heartbeat, L"", false);
+                            if (g_heartbeatShotEnabled.load()) {
+                                std::thread([]() {
+                                    for (HWND w : FindAllRobloxWindows(true)) SendRobloxScreenshot(w);
+                                }).detach();
+                            }
                         }
                     }
                 }
@@ -37756,6 +37769,11 @@ case ID_AUTO_RESET:
             ShowStatusBarOverlay(g_ramCleanerAutoStart.load() ? L"Auto RAM Cleaner enabled" : L"Auto RAM Cleaner disabled", 1700, g_hMainUiWnd && IsWindow(g_hMainUiWnd) ? g_hMainUiWnd : hwnd);
             break;
         }
+        case ID_HEARTBEAT_SHOT_TOGGLE:
+            g_heartbeatShotEnabled = !g_heartbeatShotEnabled.load();
+            SaveSettings();
+            QueueRefreshTrayMenu(g_isAfkStarted.load());
+            break;
         case ID_SCREENSHOT_TOGGLE:
             g_screenshotEnabled = !g_screenshotEnabled.load();
             SaveSettings();
