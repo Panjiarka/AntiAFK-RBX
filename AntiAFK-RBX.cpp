@@ -280,6 +280,7 @@ using namespace std::chrono_literals;
 #define ID_INTERVAL_MACRO_TOGGLE 1349
 #define ID_SCREENSHOT_TOGGLE 1990
 #define ID_HEARTBEAT_SHOT_TOGGLE 1991
+#define ID_SCREENSHOT_TEST 1992
 #define ID_RECONNECT_INTERVAL_OFF 1371
 #define ID_RECONNECT_INTERVAL_30 1372
 #define ID_RECONNECT_INTERVAL_60 1373
@@ -7190,21 +7191,29 @@ bool CheckForAutoReconnectNoFocus(HWND hRobloxWnd)
 }
 
 // Screenshot the Roblox window after a reconnect and send it to the Discord webhook
-static void SendRobloxScreenshot(HWND hwnd) {
-    if (!g_discordWebhookEnabled.load()) return;
+static std::wstring SendRobloxScreenshot(HWND hwnd) {
+    if (!g_discordWebhookEnabled.load()) return L"Webhook is disabled.";
     std::wstring url = GetDiscordWebhookUrlCopy();
-    if (!IsDiscordWebhookUrl(url) || !IsWindow(hwnd) || IsIconic(hwnd)) return;
+    if (!IsDiscordWebhookUrl(url)) return L"Webhook URL is missing or invalid.";
+    if (!IsWindow(hwnd)) return L"Roblox window not found.";
+    if (IsIconic(hwnd)) return L"Roblox is minimized. Restore it and try again.";
 
     RECT rc = {};
-    if (!GetWindowRect(hwnd, &rc)) return;
+    if (!GetWindowRect(hwnd, &rc)) return L"Could not read the window size.";
     int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0) return L"Window has no size.";
 
     HDC screen = GetDC(NULL);
     HDC mem = CreateCompatibleDC(screen);
     HBITMAP bmp = CreateCompatibleBitmap(screen, w, h);
     HGDIOBJ old = SelectObject(mem, bmp);
     BOOL captured = PrintWindow(hwnd, mem, 2 /* PW_RENDERFULLCONTENT */);
+    SelectObject(mem, old);
+    bool black = true;
+    SelectObject(mem, bmp);
+    for (int y = 1; y < 10 && black; ++y)
+        for (int x = 1; x < 10; ++x)
+            if ((GetPixel(mem, w * x / 10, h * y / 10) & 0xFFFFFF) != 0) { black = false; break; }
     SelectObject(mem, old);
 
     std::string png;
@@ -7225,15 +7234,14 @@ static void SendRobloxScreenshot(HWND hwnd) {
     DeleteObject(bmp);
     DeleteDC(mem);
     ReleaseDC(NULL, screen);
-    if (png.empty()) return;
+    if (png.empty()) return L"Capture failed (PrintWindow or PNG encoding).";
 
-    std::thread([url, png]() {
         wchar_t host[256] = {}, path[2048] = {};
         URL_COMPONENTSW uc = {};
         uc.dwStructSize = sizeof(uc);
         uc.lpszHostName = host; uc.dwHostNameLength = _countof(host);
         uc.lpszUrlPath = path;  uc.dwUrlPathLength = _countof(path);
-        if (!InternetCrackUrlW(url.c_str(), 0, 0, &uc)) return;
+        if (!InternetCrackUrlW(url.c_str(), 0, 0, &uc)) return L"Could not read the webhook URL.";
 
         const std::string b = "----AntiAfkShot7f3a9c";
         std::string body = "--" + b + "\r\n"
@@ -7241,17 +7249,35 @@ static void SendRobloxScreenshot(HWND hwnd) {
             "Content-Type: image/png\r\n\r\n" + png + "\r\n--" + b + "--\r\n";
 
         HINTERNET net = InternetOpenW(L"AntiAFK-RBX/4.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-        if (!net) return;
+        if (!net) return L"Could not start the internet connection.";
+        DWORD status = 0, statusLen = sizeof(status), netError = 0;
         HINTERNET con = InternetConnectW(net, host, uc.nPort, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
         HINTERNET req = con ? HttpOpenRequestW(con, L"POST", path, NULL, NULL, NULL,
             INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0) : NULL;
         if (req) {
             const wchar_t* head = L"Content-Type: multipart/form-data; boundary=----AntiAfkShot7f3a9c\r\n";
-            HttpSendRequestW(req, head, (DWORD)-1, (LPVOID)body.data(), (DWORD)body.size());
+            if (HttpSendRequestW(req, head, (DWORD)-1, (LPVOID)body.data(), (DWORD)body.size()))
+                HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &statusLen, NULL);
+            else netError = GetLastError();
             InternetCloseHandle(req);
         }
         if (con) InternetCloseHandle(con);
         InternetCloseHandle(net);
+    if (status < 200 || status >= 300)
+        return L"Upload failed. HTTP " + std::to_wstring(status) + L", Windows error " + std::to_wstring(netError) + L".";
+    return black ? L"Sent, but the picture looks black." : L"Screenshot sent.";
+}
+
+static void SendScreenshotAsync(HWND hwnd) {
+    std::thread([hwnd]() { SendRobloxScreenshot(hwnd); }).detach();
+}
+
+static void TestRobloxScreenshot() {
+    std::thread([]() {
+        std::wstring result = L"No Roblox window found. Open a game first.";
+        auto wins = FindAllRobloxWindows(true);
+        if (!wins.empty()) result = SendRobloxScreenshot(wins.front());
+        MessageBoxW(NULL, result.c_str(), L"Screenshot test", MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
     }).detach();
 }
 
@@ -7287,7 +7313,7 @@ static void MacroEngine_RunPendingReconnectMacros() {
             if (g_stopThread.load()) break;
             MacroEngine_ExecuteMacro(m, w);
         }
-        if (g_screenshotEnabled.load()) SendRobloxScreenshot(w);
+        if (g_screenshotEnabled.load()) SendScreenshotAsync(w);
     }
 }
 
@@ -16328,6 +16354,11 @@ void CreateTrayMenu(bool afk)
             AppendMenu(g_hMenu, MF_STRING | MF_POPUP, (UINT_PTR)hV4SimpleMenu, L"Settings");
             SetMenuIconPopup(g_hMenu, hV4SimpleMenu, 0xE713);
         }
+        HMENU hShotMenu = CreatePopupMenu();
+        AppendMenu(hShotMenu, MF_STRING | (g_screenshotEnabled.load() ? MF_CHECKED : 0), ID_SCREENSHOT_TOGGLE, L"Reconnect Screenshot");
+        AppendMenu(hShotMenu, MF_STRING | (g_heartbeatShotEnabled.load() ? MF_CHECKED : 0), ID_HEARTBEAT_SHOT_TOGGLE, L"Heartbeat Screenshot");
+        AppendMenu(hShotMenu, MF_STRING, ID_SCREENSHOT_TEST, L"Test Screenshot");
+        AppendMenu(g_hMenu, MF_STRING | MF_POPUP, (UINT_PTR)hShotMenu, L"Screenshots");
 
         AppendMenu(g_hMenu, MF_SEPARATOR, 0, NULL);
         AppendMenu(g_hMenu, MF_STRING | (g_useLegacyUi.load() ? MF_CHECKED : 0), ID_USE_LEGACY_UI, L"Use Legacy UI (Tray)");
@@ -19709,6 +19740,9 @@ struct MainUIData {
     RECT discordHeartbeatIntervalBtnRect = { 0 };
     RECT discordNotifyUtilsRamToggleRect = { 0 };
     RECT discordNotifyWatchdogToggleRect = { 0 };
+    RECT reconnectShotRect = { 0 };
+    RECT heartbeatShotRect = { 0 };
+    RECT testShotRect = { 0 };
     RECT crashWatchdogToggleRect = { 0 };
     RECT discordDisableEmbedToggleRect = { 0 };
     RECT discordMentionOnErrorsToggleRect = { 0 };
@@ -24423,6 +24457,11 @@ title = L"CPU Limit %";
                 if (PtInRect(&toggleHitboxLocal, pt)) { toggleDiscordFlag(g_discordNotifyUtilsRam); return; }
                 MainUI_Paint_DrawToggleGetHitbox(pData->discordNotifyWatchdogToggleRect, &toggleHitboxLocal);
                 if (PtInRect(&toggleHitboxLocal, pt)) { toggleDiscordFlag(g_discordNotifyWatchdog); return; }
+                MainUI_Paint_DrawToggleGetHitbox(pData->reconnectShotRect, &toggleHitboxLocal);
+                if (PtInRect(&toggleHitboxLocal, pt)) { SendMessage(g_hwnd, WM_COMMAND, ID_SCREENSHOT_TOGGLE, 0); InvalidateRect(hwnd, NULL, FALSE); return; }
+                MainUI_Paint_DrawToggleGetHitbox(pData->heartbeatShotRect, &toggleHitboxLocal);
+                if (PtInRect(&toggleHitboxLocal, pt)) { SendMessage(g_hwnd, WM_COMMAND, ID_HEARTBEAT_SHOT_TOGGLE, 0); InvalidateRect(hwnd, NULL, FALSE); return; }
+                if (PtInRect(&pData->testShotRect, pt)) { TestRobloxScreenshot(); return; }
             }
         }
     }
@@ -27042,6 +27081,12 @@ bool MainUI_Paint_DrawContent(HDC hdc, const RECT& clientRect, MainUIData* pData
         pData->helpButtonRects.push_back({ ctrlEndX - help_btn_size, y + (rowH - help_btn_size) / 2 + 4, ctrlEndX, y + (rowH - help_btn_size) / 2 + help_btn_size + 4 });
         y += rowH + vGap;
 
+        for (RECT* r : { &pData->reconnectShotRect, &pData->heartbeatShotRect, &pData->testShotRect }) {
+            pData->rowRects.push_back({ 0, y, clientRect.right, y + rowH + vGap });
+            *r = { ctrlStartX, y, ctrlEndX - help_btn_size, y + rowH };
+            y += rowH + vGap;
+        }
+
         int scrollAreaBottom = clientRect.bottom - startBtnH - disclaimerH;
         pData->webhookScrollAreaBottom = scrollAreaBottom;
         int maxWebhookScroll = y + pData->webhookScrollOffset - scrollAreaBottom - 1;
@@ -28819,6 +28864,9 @@ bool MainUI_Paint_DrawContent(HDC hdc, const RECT& clientRect, MainUIData* pData
             MainUI_Paint_DrawCompactButton(hdc, pData->discordHeartbeatIntervalBtnRect, pData->hFontText, L"\uE916", pData->isHoveringDiscordHeartbeatIntervalBtn, L"\uE916", false, 0, webhookEnabled);
             MainUI_Paint_DrawToggle(hdc, pData->discordNotifyUtilsRamToggleRect, pData->hFontText, L"RAM Cleaner", g_discordNotifyUtilsRam.load(), pData->isHoveringDiscordNotifyUtilsRamToggle, pData->discordNotifyUtilsRamAnim, false, L"\uE964", webhookEnabled);
             MainUI_Paint_DrawToggle(hdc, pData->discordNotifyWatchdogToggleRect, pData->hFontText, L"Crash Watchdog", g_discordNotifyWatchdog.load(), pData->isHoveringDiscordNotifyWatchdogToggle, pData->discordNotifyWatchdogAnim, false, L"\uE7BA", webhookEnabled);
+            MainUI_Paint_DrawToggle(hdc, pData->reconnectShotRect, pData->hFontText, L"Reconnect shot", g_screenshotEnabled.load(), false, g_screenshotEnabled.load() ? 1.0f : 0.0f, false, L"\uE722", webhookEnabled);
+            MainUI_Paint_DrawToggle(hdc, pData->heartbeatShotRect, pData->hFontText, L"Heartbeat shot", g_heartbeatShotEnabled.load(), false, g_heartbeatShotEnabled.load() ? 1.0f : 0.0f, false, L"\uE722", webhookEnabled);
+            MainUI_Paint_DrawListActionRow(hdc, pData->testShotRect, pData->hFontText, L"Test screenshot", false, false, L"\uE722", false, NULL, L"test", webhookEnabled);
             RestoreDC(hdc, savedDC);
             if (pData->webhookMaxScroll > 0) {
                 RECT sbRc = { clientRect.right - 3, webhookClipTop - 1, clientRect.right - 1, webhookClipBottom };
@@ -37769,6 +37817,9 @@ case ID_AUTO_RESET:
             ShowStatusBarOverlay(g_ramCleanerAutoStart.load() ? L"Auto RAM Cleaner enabled" : L"Auto RAM Cleaner disabled", 1700, g_hMainUiWnd && IsWindow(g_hMainUiWnd) ? g_hMainUiWnd : hwnd);
             break;
         }
+        case ID_SCREENSHOT_TEST:
+            TestRobloxScreenshot();
+            break;
         case ID_HEARTBEAT_SHOT_TOGGLE:
             g_heartbeatShotEnabled = !g_heartbeatShotEnabled.load();
             SaveSettings();
