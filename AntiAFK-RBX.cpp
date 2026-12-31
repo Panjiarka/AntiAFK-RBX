@@ -7341,47 +7341,60 @@ static bool ParseMoney(const std::wstring& text, long long& value) {
     return true;
 }
 
-// Captures the top centre of Roblox, keeps only green pixels, enlarges them and reads the text
-static bool ReadMoney(long long& value, std::wstring& note) {
-    std::vector<BYTE> out;
-    int ow = 0, oh = 0;
+static std::string BgraToPng(std::vector<BYTE>& px, int w, int h) {
+    std::string png;
+    IStream* stream = NULL;
+    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream))) return png;
+    const CLSID pngId = { 0x557cf406, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+    Gdiplus::Bitmap img(w, h, w * 4, PixelFormat32bppRGB, px.data());
+    HGLOBAL mm = NULL;
+    STATSTG st = {};
+    if (img.Save(stream, &pngId, NULL) == Gdiplus::Ok && SUCCEEDED(GetHGlobalFromStream(stream, &mm)) && SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME))) {
+        const char* data = (const char*)GlobalLock(mm);
+        if (data) { png.assign(data, (size_t)st.cbSize.QuadPart); GlobalUnlock(mm); }
+    }
+    stream->Release();
+    return png;
+}
+
+// Captures the top centre of Roblox and reads it: green pixels only first, then the plain picture
+static bool ReadMoney(long long& value, std::wstring& note, std::string* seen = NULL) {
+    std::vector<BYTE> crop;
+    int cw = 0, ch = 0, winW = 0, winH = 0;
     {
         std::lock_guard<std::recursive_mutex> noMacro(g_inputActionMutex);
         auto wins = FindAllRobloxWindows(true);
         if (wins.empty()) { note = L"No Roblox window found."; return false; }
         HWND hwnd = wins.front();
         if (IsIconic(hwnd)) { note = L"Roblox is minimized."; return false; }
-        RECT rc = {};
-        GetClientRect(hwnd, &rc);
-        int w = rc.right, h = rc.bottom;
+        RECT wr = {}, cr = {};
+        POINT origin = { 0, 0 };
+        GetWindowRect(hwnd, &wr);
+        GetClientRect(hwnd, &cr);
+        ClientToScreen(hwnd, &origin);
+        winW = wr.right - wr.left; winH = wr.bottom - wr.top;
+        int w = cr.right, h = cr.bottom, offX = origin.x - wr.left, offY = origin.y - wr.top;
         if (w < 200 || h < 150) { note = L"Roblox window is too small."; return false; }
         HDC screen = GetDC(NULL), mem = CreateCompatibleDC(screen);
         BITMAPINFO bi = {};
         bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biWidth = winW; bi.bmiHeader.biHeight = -winH;
         bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
         BYTE* px = NULL;
         HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, (void**)&px, NULL, 0);
         if (bmp) {
             HGDIOBJ old = SelectObject(mem, bmp);
-            if (PrintWindow(hwnd, mem, 3)) {
+            if (PrintWindow(hwnd, mem, 2)) { // same method as the screenshot feature
                 GdiFlush();
-                int cw = w * 3 / 10 > 420 ? w * 3 / 10 : 420;
+                cw = w * 3 / 10 > 420 ? w * 3 / 10 : 420;
                 if (cw > w) cw = w;
-                int x0 = (w - cw) / 2;
-                int ch = h / 14 > 70 ? h / 14 : 70;
-                const int pad = 30;
-                int k = 3;
-                while (k > 1 && cw * k + pad * 2 > 2500) --k; // Windows OCR rejects images over 2600 px
-                ow = cw * k + pad * 2; oh = ch * k + pad * 2;
-                out.assign((size_t)ow * oh * 4, 255);
-                for (int y = 0; y < ch * k; ++y)
-                    for (int x = 0; x < cw * k; ++x) {
-                        const BYTE* s = px + ((size_t)(y / k) * w + x0 + x / k) * 4;
-                        int b = s[0], g = s[1], r = s[2];
-                        if (g > 80 && g * 10 > r * 14 && g * 100 > b * 115)
-                            memset(&out[((size_t)(y + pad) * ow + x + pad) * 4], 0, 3);
-                    }
+                ch = h / 14 > 70 ? h / 14 : 70;
+                int x0 = offX + (w - cw) / 2;
+                if (x0 >= 0 && offY >= 0 && x0 + cw <= winW && offY + ch <= winH) {
+                    crop.resize((size_t)cw * ch * 4);
+                    for (int y = 0; y < ch; ++y)
+                        memcpy(&crop[(size_t)y * cw * 4], px + ((size_t)(offY + y) * winW + x0) * 4, (size_t)cw * 4);
+                }
             }
             SelectObject(mem, old);
             DeleteObject(bmp);
@@ -7389,12 +7402,36 @@ static bool ReadMoney(long long& value, std::wstring& note) {
         DeleteDC(mem);
         ReleaseDC(NULL, screen);
     }
-    if (out.empty()) { note = L"Could not capture Roblox."; return false; }
-    std::wstring error;
-    std::wstring text = OcrText(out, ow, oh, error);
-    if (!error.empty()) { note = error; return false; }
-    if (!ParseMoney(text, value)) { note = L"Could not read the balance. Text seen: \"" + text + L"\""; return false; }
-    return true;
+    if (crop.empty()) { note = L"Could not capture Roblox."; return false; }
+
+    const int tries[][2] = { { 2, 1 }, { 3, 1 }, { 1, 1 }, { 2, 0 }, { 3, 0 } }; // { enlargement, green only }
+    std::wstring lastText, error;
+    int green = 0;
+    for (auto& t : tries) {
+        int k = t[0];
+        const int pad = 30;
+        int ow = cw * k + pad * 2, oh = ch * k + pad * 2;
+        if (ow > 2500) continue; // Windows OCR rejects images over 2600 px
+        std::vector<BYTE> out((size_t)ow * oh * 4, 255);
+        green = 0;
+        for (int y = 0; y < ch * k; ++y)
+            for (int x = 0; x < cw * k; ++x) {
+                const BYTE* src = &crop[((size_t)(y / k) * cw + x / k) * 4];
+                BYTE* dst = &out[((size_t)(y + pad) * ow + x + pad) * 4];
+                int b = src[0], g = src[1], r = src[2];
+                bool isGreen = g > 80 && g * 10 > r * 14 && g * 100 > b * 115;
+                if (isGreen) ++green;
+                if (!t[1]) memcpy(dst, src, 3);
+                else if (isGreen) memset(dst, 0, 3);
+            }
+        if (seen && seen->empty()) *seen = BgraToPng(out, ow, oh);
+        std::wstring text = OcrText(out, ow, oh, error);
+        if (ParseMoney(text, value)) return true;
+        if (!text.empty()) lastText = text;
+    }
+    note = !error.empty() ? error : L"Could not read the balance. Text seen: \"" + lastText + L"\"";
+    note += L"\nWindow " + std::to_wstring(winW) + L"x" + std::to_wstring(winH) + L", green pixels " + std::to_wstring(green);
+    return false;
 }
 
 static std::wstring Money(long long v, bool sign = false) {
@@ -7515,7 +7552,12 @@ static void TestMoneyReading() {
 #endif
         long long v = 0;
         std::wstring note;
-        if (ReadMoney(v, note)) note = L"Balance read: " + Money(v);
+        std::string seen;
+        if (ReadMoney(v, note, &seen)) note = L"Balance read: " + Money(v);
+        else if (!seen.empty() && g_discordWebhookEnabled.load()) {
+            PostMoneyReport(L"Money reading test (this is what the reader sees)\n" + note, seen);
+            note += L"\nThe picture it saw was sent to your webhook.";
+        }
         MessageBoxW(NULL, note.c_str(), L"Money reading test", MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
     }).detach();
 }
